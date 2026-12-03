@@ -3509,14 +3509,16 @@ function plDesenhar(){
     <label style="display:flex; gap:8px; align-items:center; font-weight:400; margin:8px 0 0; cursor:pointer;"><input type="checkbox" style="width:18px; height:18px; margin:0;" ${plF.zeros?'checked':''} onchange="plSet('zeros',this.checked)"> Mostrar também itens sem verba (vendidos no preço cheio, R$ 0,00) — ${plCache.rows.filter(r=>Math.abs(r.valor)<0.005).length} item(ns)</label>
     <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:6px;">
       <button class="btn-s" style="width:auto;" onclick="plCSV()">⬇️ CSV (Excel)</button>
-      <button class="btn-s" style="width:auto;" onclick="plTXT()" title="EAN;quantidade — para importar no VR (sem rebaixa)">⬇️ TXT para o VR</button>
+      <button class="btn-s" style="width:auto;" onclick="plTXT()" title="Só o que ainda não foi enviado ao VR (EAN;quantidade, sem rebaixa)">⬇️ TXT para o VR (só o novo)</button>
       <button class="btn-s" style="width:auto;" onclick="plPDF()">⬇️ PDF para a loja</button>
     </div>
+    <div id="plExp" class="muted" style="font-size:12px; margin-top:8px;"></div>
   </div>
   <div class="card" style="padding:8px;">
     <div id="plTab"></div>
   </div>`;
   plDesenharTabela();
+  plCarregarExp();
 }
 function plDesenharTabela(){
   const el = document.getElementById("plTab"); if(!el || !plCache) return;
@@ -3592,18 +3594,163 @@ function plCSV(){
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `quebra_${plCache.lj}_${plCache.mes}.csv`; a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href), 5000);
 }
-function plTXT(){
-  // Arquivo para importar no VR: uma linha por EAN, "EAN;quantidade" (ex.: 7894900700015;25).
-  // Rebaixa fica de fora: foi vendida no PDV e já saiu do estoque — lançar de novo duplicaria a baixa.
-  const rows = plFiltrar().filter(r => r.col !== "rebaixa");
+// ===== Exportação TXT para o VR — incremental =====
+// Cada exportação grava em exportacoes_vr (loja, mês, EAN, qtd, lote do arquivo).
+// A próxima exporta só a diferença: quebra atual do EAN no mês − o que já foi exportado.
+// Rebaixa fica de fora: foi vendida no PDV e já saiu do estoque — lançar de novo duplicaria a baixa.
+const SQL_EXPORT_VR = "create table if not exists exportacoes_vr (id bigserial primary key, lote text not null, loja text not null, mes text not null, ean text not null, qtd numeric not null, exportado_em timestamptz not null default now(), exportado_por text); create index if not exists exportacoes_vr_lm on exportacoes_vr(loja, mes); alter table exportacoes_vr enable row level security; create policy exportacoes_vr_app on exportacoes_vr for all to anon, authenticated using (true) with check (true);";
+function plQtdVR(q){ const n = Math.round(q*1000)/1000; return Number.isInteger(n) ? String(n) : String(n).replace(".",","); }
+function plAtualPorEan(lista){
   const porEan = {};
-  rows.forEach(r => { const e = String(r.ean||"").replace(/\D/g,""); if(!e) return; porEan[e] = (porEan[e]||0) + (Number(r.qtd)||0); });
-  const fmt = q => { const n = Math.round(q*1000)/1000; return Number.isInteger(n) ? String(n) : String(n).replace(".",","); };
-  const linhas = Object.entries(porEan).filter(([,q]) => q > 0).map(([e,q]) => e+";"+fmt(q));
-  if(!linhas.length) return alert("Nada para exportar neste filtro (rebaixa não entra no TXT do VR).");
+  lista.filter(r => r.col !== "rebaixa").forEach(r => { const e = String(r.ean||"").replace(/\D/g,""); if(!e) return; porEan[e] = (porEan[e]||0) + (Number(r.qtd)||0); });
+  return porEan;
+}
+async function plLerExp(lj, mes){
+  const rows = await sbTodos(()=>sb.from("exportacoes_vr").select("lote,ean,qtd,exportado_em,exportado_por").eq("loja",lj).eq("mes",mes).order("id"));
+  return rows || [];
+}
+function plBaixarTXT(linhas, nome){
   const blob = new Blob([linhas.join("\r\n")+"\r\n"], {type:"text/plain;charset=utf-8"});
-  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `perdas_vr_${plCache.lj}_${plCache.mes}.txt`; a.click();
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = nome; a.click();
   setTimeout(()=>URL.revokeObjectURL(a.href), 5000);
+}
+function plFaltaTabela(e){ return /exportacoes_vr|PGRST205|does not exist|42P01/i.test((e && (e.message||e.code))||String(e)); }
+// ----- Senha de exportação para o VR -----
+// Guardada só como hash (SHA-256 + sal) numa linha especial de exportacoes_vr (loja "_CONFIG"), que as consultas por loja nunca leem.
+// Vale para exportar, baixar de novo e desfazer. Depois de digitada, vale 15 min neste aparelho.
+const EXPVR_SAL = "rendemais-export-vr|";
+let expVrOkAte = 0;
+async function expVrHash(t){ const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(EXPVR_SAL + t)); return Array.from(new Uint8Array(b)).map(x=>x.toString(16).padStart(2,"0")).join(""); }
+async function expVrHashSalvo(){
+  const { data, error } = await sb.from("exportacoes_vr").select("ean").eq("loja","_CONFIG").eq("mes","senha").order("id",{ascending:false}).limit(1);
+  if(error) throw error;
+  return data && data[0] ? data[0].ean : null;
+}
+function expVrModal(titulo, texto, campos){
+  return new Promise(res => {
+    const ov = document.createElement("div");
+    ov.style.cssText = "position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:9999; display:flex; align-items:center; justify-content:center; padding:16px;";
+    ov.innerHTML = `<div class="card" style="max-width:360px; width:100%; margin:0;">
+      <h2 style="margin-top:0;">${titulo}</h2><p class="muted" style="font-size:13px;">${texto}</p>
+      ${campos.map((c,i)=>`<label>${c}</label><input type="password" id="expvr${i}" autocomplete="new-password">`).join("")}
+      <div id="expvrErr" style="color:#B71C1C; font-size:12px; min-height:16px;"></div>
+      <div style="display:flex; gap:8px; margin-top:8px;"><button class="btn-s" id="expvrCanc">Cancelar</button><button class="btn-p" id="expvrOk">Confirmar</button></div></div>`;
+    document.body.appendChild(ov);
+    const fim = v => { ov.remove(); res(v); };
+    const ok = () => fim(campos.map((c,i)=>document.getElementById("expvr"+i).value));
+    ov.querySelector("#expvrCanc").onclick = () => fim(null);
+    ov.querySelector("#expvrOk").onclick = ok;
+    ov.querySelectorAll("input").forEach(inp => inp.addEventListener("keydown", e => { if(e.key==="Enter") ok(); }));
+    setTimeout(()=>{ const f = document.getElementById("expvr0"); if(f) f.focus(); }, 50);
+  });
+}
+async function expVrGravarSenha(nova){
+  const h = await expVrHash(nova);
+  const { error } = await sb.from("exportacoes_vr").insert({ lote:"config", loja:"_CONFIG", mes:"senha", ean:h, qtd:0, exportado_por: sess && sess.nome });
+  if(error) throw error;
+  await sb.from("exportacoes_vr").delete().eq("loja","_CONFIG").eq("mes","senha").neq("ean",h);
+}
+async function expVrCriarSenha(titulo){
+  const v = await expVrModal(titulo, "Mínimo 6 caracteres. Só quem souber a senha consegue gerar, baixar de novo ou desfazer o TXT do VR.", ["Nova senha","Repita a nova senha"]);
+  if(!v) return false;
+  if(v[0].length < 6){ alert("A senha precisa ter pelo menos 6 caracteres."); return false; }
+  if(v[0] !== v[1]){ alert("As duas senhas não conferem."); return false; }
+  try{ await expVrGravarSenha(v[0]); }catch(e){ alert("Não consegui gravar a senha: "+(e.message||e)); return false; }
+  expVrOkAte = Date.now() + 15*60000;
+  alert("Senha de exportação gravada.");
+  return true;
+}
+async function exigirSenhaExportVR(){
+  if(Date.now() < expVrOkAte) return true;
+  let salvo;
+  try{ salvo = await expVrHashSalvo(); }catch(e){ alert(plFaltaTabela(e) ? "Falta criar a tabela exportacoes_vr no Supabase." : "Erro ao verificar a senha: "+(e.message||e)); return false; }
+  if(!salvo) return expVrCriarSenha("Criar senha de exportação para o VR");
+  const v = await expVrModal("Senha de exportação", "Digite a senha para enviar ao VR.", ["Senha"]);
+  if(!v) return false;
+  if(await expVrHash(v[0]) !== salvo){ alert("Senha incorreta."); return false; }
+  expVrOkAte = Date.now() + 15*60000;
+  return true;
+}
+async function expVrTrocarSenha(){
+  let salvo; try{ salvo = await expVrHashSalvo(); }catch(e){ return alert("Erro: "+(e.message||e)); }
+  if(salvo){
+    const v = await expVrModal("Trocar senha de exportação", "Primeiro, a senha atual.", ["Senha atual"]);
+    if(!v) return;
+    if(await expVrHash(v[0]) !== salvo) return alert("Senha atual incorreta.");
+  }
+  await expVrCriarSenha("Nova senha de exportação");
+}
+async function plTXT(){
+  if(!plCache) return;
+  if(!(await exigirSenhaExportVR())) return;
+  const { lj, mes } = plCache;
+  let feitos;
+  try{ feitos = await plLerExp(lj, mes); }
+  catch(e){
+    if(plFaltaTabela(e)) return alert("Falta criar a tabela exportacoes_vr no Supabase (uma vez só). Avise o Luciano/Claude.");
+    return alert("Erro ao ler as exportações anteriores: "+(e.message||e));
+  }
+  const ja = {}; feitos.forEach(f => { ja[f.ean] = (ja[f.ean]||0) + (Number(f.qtd)||0); });
+  const atual = plAtualPorEan(plFiltrar());
+  const novos = [], menores = [];
+  Object.entries(atual).forEach(([e,q]) => {
+    const d = Math.round((q - (ja[e]||0))*1000)/1000;
+    if(d > 0) novos.push([e,d]);
+    else if(d < 0) menores.push(`${e}: já enviado ${plQtdVR(ja[e])}, agora ${plQtdVR(q)}`);
+  });
+  if(!novos.length){
+    alert("Nada novo para enviar ao VR neste filtro — tudo já foi exportado."+(menores.length?"\n\nAtenção, estes itens tiveram a quantidade REDUZIDA depois da exportação (ajuste à mão no VR):\n"+menores.join("\n"):""));
+    return;
+  }
+  const lote = new Date().toISOString();
+  const reg = novos.map(([e,d]) => ({ lote, loja:lj, mes, ean:e, qtd:d, exportado_por: sess && sess.nome }));
+  for(let i=0;i<reg.length;i+=500){
+    const { error } = await sb.from("exportacoes_vr").insert(reg.slice(i,i+500));
+    if(error){
+      if(i>0) await sb.from("exportacoes_vr").delete().eq("lote",lote);
+      if(plFaltaTabela(error)) return alert("Falta criar a tabela exportacoes_vr no Supabase (uma vez só). Avise o Luciano/Claude.");
+      return alert("Não gravei a exportação, então o arquivo NÃO foi gerado: "+(error.message||error));
+    }
+  }
+  const hora = lote.slice(0,16).replace(/[-:T]/g,"");
+  plBaixarTXT(novos.map(([e,d]) => e+";"+plQtdVR(d)), `perdas_vr_${lj}_${mes}_${hora}.txt`);
+  if(menores.length) alert("Arquivo gerado. Atenção, estes itens tiveram a quantidade REDUZIDA depois de já exportados (ajuste à mão no VR):\n"+menores.join("\n"));
+  plCarregarExp();
+}
+async function plCarregarExp(){
+  const el = document.getElementById("plExp"); if(!el || !plCache) return;
+  const { lj, mes } = plCache;
+  let feitos;
+  try{ feitos = await plLerExp(lj, mes); }
+  catch(e){ el.innerHTML = plFaltaTabela(e) ? '⚠️ Tabela <b>exportacoes_vr</b> ainda não existe no Supabase — o TXT incremental não funciona até ela ser criada.' : ''; return; }
+  if(!plCache || plCache.lj!==lj || plCache.mes!==mes) return;
+  const lotes = {}; feitos.forEach(f => { const x = lotes[f.lote] || (lotes[f.lote] = { lote:f.lote, quando:f.exportado_em, por:f.exportado_por, itens:0, qtd:0 }); x.itens++; x.qtd += Number(f.qtd)||0; });
+  const lista = Object.values(lotes).sort((a,b)=> a.lote < b.lote ? 1 : -1);
+  const ja = {}; feitos.forEach(f => { ja[f.ean] = (ja[f.ean]||0) + (Number(f.qtd)||0); });
+  const atual = plAtualPorEan(plCache.rows);
+  const pend = Object.entries(atual).filter(([e,q]) => q - (ja[e]||0) > 0.0005).length;
+  const dt = iso => new Date(iso).toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
+  el.innerHTML = `<b style="color:${pend?'#B71C1C':'#2E7D32'};">${pend ? pend+" item(ns) com quantidade nova ainda não enviada ao VR" : "Tudo deste mês já foi enviado ao VR"}</b>`
+    + ` · <a href="javascript:void(0)" onclick="expVrTrocarSenha()" style="color:var(--mut);">🔑 senha de exportação</a>`
+    + (lista.length ? `<div style="margin-top:6px;">Exportações deste mês:</div>` + lista.map(x => `
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:3px 0; border-bottom:1px solid #eee;">
+        <span>${dt(x.quando)} · ${x.itens} item(ns) · ${plQtdVR(x.qtd)} un · ${x.por||""}</span>
+        <button class="btn-s" style="width:auto; padding:3px 8px; font-size:11px;" onclick="plRebaixar('${x.lote}')">⬇️ baixar de novo</button>
+        <button class="btn-s" style="width:auto; padding:3px 8px; font-size:11px; color:#B71C1C;" onclick="plDesfazer('${x.lote}')">↩️ desfazer (não importei no VR)</button>
+      </div>`).join("") : "");
+}
+async function plRebaixar(lote){
+  if(!(await exigirSenhaExportVR())) return;
+  const { data, error } = await sb.from("exportacoes_vr").select("ean,qtd,loja,mes").eq("lote",lote).order("id");
+  if(error || !data || !data.length) return alert("Não encontrei essa exportação.");
+  plBaixarTXT(data.map(r => r.ean+";"+plQtdVR(Number(r.qtd))), `perdas_vr_${data[0].loja}_${data[0].mes}_${lote.slice(0,16).replace(/[-:T]/g,"")}.txt`);
+}
+async function plDesfazer(lote){
+  if(!confirm("Desfazer esta exportação?\n\nUse só se esse arquivo NÃO foi importado no VR. Os itens voltam a sair na próxima exportação.")) return;
+  if(!(await exigirSenhaExportVR())) return;
+  const { error } = await sb.from("exportacoes_vr").delete().eq("lote",lote);
+  if(error) return alert("Erro ao desfazer: "+(error.message||error));
+  plCarregarExp();
 }
 function plPDF(){
   if(!window.jspdf) return alert("Biblioteca de PDF ainda carregando — tente de novo em 2 segundos.");
