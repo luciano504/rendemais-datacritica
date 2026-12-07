@@ -240,6 +240,19 @@ async function carregarLotes(){
   }
   cache.chaveLotes = chave; cache.lotesEm = Date.now(); dadosSujos = false; cache.histOk = false;
 }
+/* Lote fora do recorte da Gestão (ex.: vence em mais de 30 dias, aberto pela aba Risco): busca direto pelo id. */
+async function garantirLote(id){
+  if(!id || cache.lotes.find(x=>x.id===id)) return;
+  const {data:l} = await sb.from("lotes").select("*, produtos(descricao,secao)").eq("id", id).maybeSingle();
+  if(!l) return;
+  cache.lotes.push(l);
+  const {data:pl} = await sb.from("produtos_loja").select("*").eq("ean", l.ean);
+  (pl||[]).forEach(p=>{ cache.plojas[p.ean+"|"+p.loja]=p; });
+  const corte = new Date(Date.now()-DIAS_VMD*86400000).toISOString().slice(0,10);
+  const {data:vd} = await sb.from("vendas_dia").select("ean,loja,qtd").eq("ean", l.ean).gte("data", corte);
+  const soma = {}; (vd||[]).forEach(v=>{ const k=v.ean+"|"+v.loja; soma[k]=(soma[k]||0)+Number(v.qtd); });
+  Object.entries(soma).forEach(([k,q])=>{ if(!(k in cache.vendas)) cache.vendas[k]=q; });   // não soma em cima do que já foi carregado
+}
 async function carregarHist(loteId){
   const {data,error} = await sb.from("precos_hist").select("*").eq("lote_id",loteId).order("criado_em");
   if(error) throw error;
@@ -467,7 +480,7 @@ async function render(){
     else if(route.page==="placas"){ await carregarLotes(); await histTodos(); if(sess.papel==="fornecedor") await carregarEansForn(); v.innerHTML = vPlacas(); }
     else if(route.page==="fornhome"){ await carregarLotes(); await histTodos(); v.innerHTML = await vFornHome(); }
     else if(route.page==="gestor"){ await carregarLotes(); await histTodos(); await carregarSugestoes(); v.innerHTML = vGestor(); }
-    else if(route.page==="itemdet"){ await carregarLotes(); await carregarSugestoes(); const l=cache.lotes.find(x=>x.id===route.param); if(l) await carregarHist(l.id); v.innerHTML = vItem(route.param); }
+    else if(route.page==="itemdet"){ await carregarLotes(); await carregarSugestoes(); await garantirLote(route.param); const l=cache.lotes.find(x=>x.id===route.param); if(l) await carregarHist(l.id); v.innerHTML = vItem(route.param); }
     else if(route.page==="risco"){ v.innerHTML = '<div class="card center muted">Calculando o risco…</div>'; await vRisco(); }
     else if(route.page==="sugestoes"){ v.innerHTML = '<div class="card center muted">Carregando sugestões…</div>'; await vSugestoes(); }
     else if(route.page==="perdasloja"){ v.innerHTML = '<div class="card center muted">Carregando itens da quebra…</div>'; await vPerdasLoja(route.param); }
