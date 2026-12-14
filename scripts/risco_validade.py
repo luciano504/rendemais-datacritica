@@ -37,7 +37,7 @@ VR_URL = os.environ["VR_URL"]
 SB_URL = "https://estciwkeihmokvlnvaum.supabase.co"
 # a chave publicável é a mesma do app (pública); usa a secreta se existir
 SB_KEY = os.environ.get("SUPABASE_KEY") or "sb_publishable_l14fjxQmWUeu5OXlZJ35GA_-X3ESkgZ"
-LOJAS = {1: "L01", 2: "L02", 3: "L03", 4: "L04", 5: "L05", 8: "L08", 9: "L09"}
+LOJAS = {1: "L01", 2: "L02", 3: "L03", 5: "L05", 8: "L08", 9: "L09"}  # L04 Lojão fechou em nov/2026
 IDS = ",".join(str(i) for i in LOJAS)
 FOLGA = 5
 SECOES_FORA = {"MATERIA PRIMA", "MATÉRIA PRIMA"}
