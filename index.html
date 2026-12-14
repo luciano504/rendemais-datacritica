@@ -133,7 +133,11 @@ let dadosSujos = true;
     ["insert","update","upsert","delete"].forEach(m=>{ if(typeof q[m]==="function"){ const o=q[m].bind(q); q[m]=(...a)=>{ dadosSujos=true; return o(...a); }; } });
     return q; }; }
 
-const LOJAS = {L01:"L01 Veneza",L02:"L02 Máximo",L03:"L03 Royal",L04:"L04 Lojão",L05:"L05 Alvorada",L08:"L08 Tradição",L09:"L09 Massangana"};
+const LOJAS = {L01:"L01 Veneza",L02:"L02 Máximo",L03:"L03 Royal",L05:"L05 Alvorada",L08:"L08 Tradição",L09:"L09 Massangana"};
+// Lojas fechadas: somem de seletores, listas e comparações (não entram em Object.keys/entries),
+// mas o nome continua resolvendo em LOJAS["L04"] para registros antigos.
+const LOJAS_FECHADAS = {L04:"L04 Lojão (fechada)"};
+Object.entries(LOJAS_FECHADAS).forEach(([k,v]) => Object.defineProperty(LOJAS, k, {value:v, enumerable:false}));
 const LOJA_COR = {L01:"#1976D2", L02:"#388E3C", L03:"#C2185B", L04:"#E91E63", L05:"#F57C00", L08:"#7B1FA2", L09:"#00838F"};
 function badgeLoja(cod){ return `<span class="badge-loja" style="background:${LOJA_COR[cod]||'#607D8B'}">${cod}</span>`; }
 const PAPEIS = {operador:"Operador",prevencao:"Prevenção de perdas",gestor:"Gestor",fornecedor:"Fornecedor"};
@@ -219,7 +223,7 @@ async function carregarLotes(){
     if(!verLongos) q = q.lte("validade", limiteISO());      // vencidos + até o horizonte
     return q;
   });
-  cache.lotes = data;
+  cache.lotes = (data||[]).filter(l => !(l.loja in LOJAS_FECHADAS));
   // quantos ficaram de fora (só a contagem, sem trazer as linhas)
   cache.nLongos = 0;
   if(!verLongos){
@@ -2188,6 +2192,7 @@ const RD_EIXOS = [
   {k:"balanco", curto:"Balanço",          nome:"Balanço",            dica:"diferença do balanço ÷ compras"}
 ];
 const RD_PCT = new Set(["detec","foto","antec","usorisco"]);
+const RD_FORA_NOTA = new Set(["balanco"]);   // eixos que aparecem no radar mas não entram na nota geral
 async function montarRadar(mes, porLoja, ress, descPorLote, balInf){
   // risco de hoje (agir agora), por loja
   let risco = [];
@@ -2272,7 +2277,7 @@ async function montarRadar(mes, porLoja, ress, descPorLote, balInf){
   // nota 0–100 (100 = melhor). Taxas de perda: 100 = zero, 50 = média da rede, 0 = o dobro da média.
   const rel = (v, m) => v===null ? null : (m>0 ? Math.max(0, Math.min(100, 100 - 50*v/m)) : (v>0 ? 0 : 100));
   const nota = (v, k) => {
-    if(k==="balanco" && v==="sem") return 0;
+    if(k==="balanco" && v==="sem") return null;   // sem balanço no mês = sem dado (não pesa)
     if(v===null || v===undefined) return null;
     if(RD_PCT.has(k)) return Math.max(0, Math.min(100, v));
     return rel(v, rede[k]);
@@ -2313,9 +2318,10 @@ async function montarRadar(mes, porLoja, ress, descPorLote, balInf){
   const cards = lojas.map(lj=>{
     const c = cru[lj];
     const notas = {}; RD_EIXOS.forEach(e=>{ notas[e.k] = nota(c[e.k], e.k); });
-    const validas = RD_EIXOS.map(e=>notas[e.k]).filter(v=>v!==null);
+    // Balanço aparece no gráfico, mas NÃO entra na nota geral: só existe no mês em que se faz balanço
+    const validas = RD_EIXOS.filter(e=>!RD_FORA_NOTA.has(e.k)).map(e=>notas[e.k]).filter(v=>v!==null);
     const geral = validas.length ? Math.round(validas.reduce((a,b)=>a+b,0)/validas.length) : null;
-    const fracos = RD_EIXOS.filter(e=>notas[e.k]!==null && notas[e.k]<40).map(e=>e.nome);
+    const fracos = RD_EIXOS.filter(e=>!RD_FORA_NOTA.has(e.k) && notas[e.k]!==null && notas[e.k]<40).map(e=>e.nome);
     const leitura = !c.compras ? "Sem compras registradas no mês — índice não calculado."
       : fracos.length ? `Atenção: ${fracos.join(", ")}.` : "Todos os aspectos na média da rede ou melhor.";
     const linhas = RD_EIXOS.map(e=>{
@@ -2348,7 +2354,7 @@ async function montarRadar(mes, porLoja, ress, descPorLote, balInf){
       <div style="font-size:12.5px;">Cada ponta do gráfico é um aspecto da prevenção. <b>Quanto mais perto da borda, melhor.</b>
       Nas quatro perdas (rebaixa, vencidos, risco e balanço) a nota compara a loja com a rede: 100 = perda zero, 50 = igual à média da rede, 0 = o dobro da média.
       Nas outras quatro a nota é o próprio percentual: <b>Antecedência</b> = % dos lotes que a própria loja cadastrou com ${RD_ANTEC_MIN} dias ou mais antes de vencer (tempo de agir com rebaixa; a mediana de dias aparece na tabela);
-      <b>Uso do Risco</b> = % dos itens "agir agora" da aba Risco que a loja já pôs em acompanhamento; Detecção; e Descarte com foto. Loja sem balanço digitado no mês fica com nota 0 nesse eixo.</div>
+      <b>Uso do Risco</b> = % dos itens "agir agora" da aba Risco que a loja já pôs em acompanhamento; Detecção; e Descarte com foto. <b>Balanço</b> aparece no gráfico só como informação e <b>não entra na nota geral</b>, porque só existe no mês em que se faz o balanço; sem balanço digitado, o eixo fica "sem dado".</div>
       <div class="rd-leg"><span><span style="display:inline-block; width:18px; border-top:2px solid #0E2A47; vertical-align:middle;"></span> a loja</span>
         <span><span style="display:inline-block; width:18px; border-top:2px dashed #78909C; vertical-align:middle;"></span> média da rede</span>
         <span style="color:#2E7D32;">● 67 ou mais</span><span style="color:#F9A825;">● 40 a 66</span><span style="color:#C62828;">● abaixo de 40</span></div>
