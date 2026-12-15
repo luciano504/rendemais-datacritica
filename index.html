@@ -2639,58 +2639,92 @@ async function vFornEstoque(){
   }catch(e){ view.innerHTML = `<div class="alertbox a-red">${e.message||e}</div>`; }
 }
 function fmtQ(n){ n=Number(n)||0; return n.toLocaleString("pt-BR",{maximumFractionDigits: n<10?1:0}); }
-function feSet(k,v){ if(k==="loja") feLoja = (feLoja===v?null:v); if(k==="bloco") feBloco = (feBloco===v?null:v); feDesenhar(); }
+let feBusca = "", feOrdem = "valor", feMax = 50;
+const FE_BL = { risco:{t:"Risco de vencer", c:"#C62828", d:"o ritmo de venda não zera o lote antes da validade", a:"Sugira rebaixa, troca ou recolhimento"},
+  novo:{t:"Recém-chegado", c:"#1565C0", d:`entrou há menos de ${FE_NOVO} dias e ainda não girou; não é risco, mas confira se já está na área de venda`, a:""},
+  parado:{t:"Parado", c:"#6D4C41", d:"estoque sem venda no PDV", a:"Confira a exposição na loja e proponha ação ou troca"},
+  excesso:{t:"Excesso", c:"#EF6C00", d:`estoque acima de ${FE_COBERTURA} dias de venda (valor = o que passa dos ${FE_COBERTURA} dias)`, a:"Proponha ação de venda antes de novo pedido"} };
+function feSet(k,v){
+  if(k==="loja") feLoja = v||null;
+  if(k==="bloco") feBloco = (feBloco===v||!v) ? null : v;
+  if(k==="cel"){ [feLoja, feBloco] = v.split("|"); }
+  if(k==="limpar"){ feLoja=null; feBloco=null; feBusca=""; }
+  if(k==="busca") feBusca = v;
+  if(k==="ordem") feOrdem = v;
+  feMax = k==="mais" ? feMax+100 : 50;
+  if(k==="busca"||k==="ordem"||k==="mais") feLista(); else feDesenhar();
+}
+function feFiltrar(semBloco){
+  const b = normNome(feBusca||"");
+  return feCache.itens.filter(i=>(!feLoja||i.loja===feLoja) && (semBloco||!feBloco||i.bloco===feBloco) && (!b||normNome(i.desc||"").includes(b)||String(i.ean).includes(b)));
+}
 function feDesenhar(){
   const view = document.getElementById("view"); if(!feCache) return;
-  const BL = { risco:{t:"Risco de vencer", c:"#C62828", d:"o ritmo de venda não zera o lote antes da validade"},
-               novo:{t:"Recém-chegado", c:"#1565C0", d:`entrou há menos de ${FE_NOVO} dias e ainda não girou; não é risco, mas confira se já está na área de venda`},
-               parado:{t:"Parado", c:"#6D4C41", d:"estoque sem venda no PDV"},
-               excesso:{t:"Excesso", c:"#EF6C00", d:`estoque acima de ${FE_COBERTURA} dias de venda (valor = o que passa dos ${FE_COBERTURA} dias)`} };
-  const todos = feCache.itens;
-  const tot = b => todos.filter(i=>i.bloco===b).reduce((a,i)=>a+i.valor,0);
-  const lojas = [...new Set(todos.map(i=>i.loja))].sort();
-  const porLoja = lj => { const o={}; ["risco","novo","parado","excesso"].forEach(b=>{ const l=todos.filter(i=>i.loja===lj&&i.bloco===b); o[b]={n:l.length,v:l.reduce((a,i)=>a+i.valor,0)}; }); return o; };
-  const sel = todos.filter(i=>(!feLoja||i.loja===feLoja)&&(!feBloco||i.bloco===feBloco)).sort((a,b)=>{ const o={risco:0,novo:1,parado:2,excesso:3}; return o[a.bloco]-o[b.bloco] || b.valor-a.valor; });
-  const card = b => `<div class="kpi" style="cursor:pointer; flex:1 1 130px; border:2px solid ${feBloco===b?BL[b].c:'transparent'};" onclick="feSet('bloco','${b}')"><div class="v" style="color:${BL[b].c}">${brl(tot(b))}</div><div class="l">${BL[b].t} · ${todos.filter(i=>i.bloco===b).length} itens</div></div>`;
+  const R$ = v => "R$ "+Math.round(v).toLocaleString("pt-BR");
+  const soma = l => l.reduce((a,i)=>a+i.valor,0);
+  const lojas = [...new Set(feCache.itens.map(i=>i.loja))].sort();
+  const daLoja = feCache.itens.filter(i=>!feLoja||i.loja===feLoja);
+  const bt = (on,cor,txt,fn) => `<button type="button" aria-pressed="${on}" onclick="${fn}" style="width:auto; margin:0; padding:9px 14px; min-height:42px; border-radius:21px; font-size:13px; font-weight:600; cursor:pointer; border:1.5px solid ${on?cor:'var(--line)'}; background:${on?cor:'#fff'}; color:${on?'#fff':'#26323F'};">${txt}</button>`;
+  const st = b => { const l=daLoja.filter(i=>i.bloco===b), on=feBloco===b, c=FE_BL[b].c;
+    return `<button type="button" aria-pressed="${on}" onclick="feSet('bloco','${b}')" style="flex:1 1 135px; width:auto; margin:0; text-align:left; padding:10px 12px; border-radius:12px; cursor:pointer; border:2px solid ${on?c:'var(--line)'}; background:${on?c:'#fff'}; color:${on?'#fff':'#26323F'};">
+      <div style="font-size:13px; font-weight:600;">${FE_BL[b].t}</div><div style="font-size:18px; font-weight:700; color:${on?'#fff':c};">${R$(soma(l))}</div><div style="font-size:12px; font-weight:400;">${l.length} itens</div></button>`; };
+  const bl = Object.keys(FE_BL), filtrado = feLoja||feBloco;
   view.innerHTML = `
   <div class="card">
     <h2>Seu estoque nas lojas Rende Mais</h2>
-    <p class="muted">${feCache.nome} — produtos seus que precisam de ação para girar. Valores a custo. Toque num quadro ou numa loja para filtrar.</p>
-    <div class="kpis" style="flex-wrap:wrap;">${card("risco")}${card("novo")}${card("parado")}${card("excesso")}</div>
-    <p class="muted" style="font-size:12px; margin-top:6px;">
-      <b style="color:${BL.risco.c}">Risco de vencer</b>: ${BL.risco.d}. · <b style="color:${BL.novo.c}">Recém-chegado</b>: ${BL.novo.d}. · <b style="color:${BL.parado.c}">Parado</b>: ${BL.parado.d}. · <b style="color:${BL.excesso.c}">Excesso</b>: ${BL.excesso.d}.
-    </p>
+    <p class="muted">${feCache.nome}. Valores a custo.</p>
+    <label>Loja</label>
+    <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px;">${bt(!feLoja,"#0E2A47","Todas","feSet('loja','')")}${lojas.map(l=>bt(feLoja===l,"#0E2A47",LOJAS[l]||l,`feSet('loja','${l}')`)).join("")}</div>
+    <label>Status</label>
+    <div style="display:flex; flex-wrap:wrap; gap:8px;">${bl.map(st).join("")}</div>
+    <p class="muted" style="font-size:12px; margin:10px 0 0;">${feBloco?`<b style="color:${FE_BL[feBloco].c}">${FE_BL[feBloco].t}</b>: ${FE_BL[feBloco].d}.`:'Toque num status para ver só esses itens. Toque de novo para voltar a todos.'}</p>
   </div>
-  <div class="card">
-    <h2>Por loja</h2>
-    <table style="width:100%; border-collapse:collapse; font-size:13px;">
-      <thead style="position:sticky; top:0; background:#fff;"><tr style="color:var(--mut); text-align:right;"><th style="text-align:left; padding:6px;">Loja</th><th style="padding:6px;">Risco de vencer</th><th style="padding:6px;">Recém-chegado</th><th style="padding:6px;">Parado</th><th style="padding:6px;">Excesso</th></tr></thead>
-      <tbody>${lojas.map(lj=>{ const o=porLoja(lj); return `<tr style="border-top:1px solid var(--line); cursor:pointer; ${feLoja===lj?'background:#E3F2FD;':''}" onclick="feSet('loja','${lj}')">
-        <td style="padding:6px;"><b>${LOJAS[lj]||lj}</b></td>
-        ${["risco","novo","parado","excesso"].map(b=>`<td style="padding:6px; text-align:right;">${o[b].n?`R$ ${Math.round(o[b].v).toLocaleString("pt-BR")}<br><span class="muted" style="font-size:11px;">${o[b].n} itens</span>`:'<span class="muted">—</span>'}</td>`).join("")}</tr>`; }).join("")}
-      </tbody>
+  ${filtrado?'':`<div class="card">
+    <h2>Panorama por loja</h2>
+    <p class="muted" style="font-size:12px;">Em R$. Toque num valor para abrir os itens daquela loja e daquele status.</p>
+    <table style="width:100%; border-collapse:collapse; font-size:12px;">
+      <thead style="position:sticky; top:0; background:#fff;"><tr style="color:var(--mut); text-align:right;"><th style="text-align:left; padding:6px 2px;">Loja</th>${bl.map(b=>`<th style="padding:6px 2px;">${FE_BL[b].t}</th>`).join("")}</tr></thead>
+      <tbody>${lojas.map(l=>`<tr style="border-top:1px solid var(--line);"><td style="padding:8px 2px;"><b>${LOJAS[l]||l}</b></td>${bl.map(b=>{ const x=feCache.itens.filter(i=>i.loja===l&&i.bloco===b);
+        return `<td style="padding:8px 2px; text-align:right;${x.length?' cursor:pointer;':''}" ${x.length?`onclick="feSet('cel','${l}|${b}')"`:''}>${x.length?`<b style="color:${FE_BL[b].c}; white-space:nowrap;">${Math.round(soma(x)).toLocaleString("pt-BR")}</b><br><span class="muted" style="font-size:11px;">${x.length} itens</span>`:'<span class="muted">—</span>'}</td>`; }).join("")}</tr>`).join("")}</tbody>
     </table>
-  </div>
-  <div class="card" style="padding:8px;">
-    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; padding:4px;">
-      <b>${sel.length} itens${feLoja?` · ${LOJAS[feLoja]}`:''}${feBloco?` · ${BL[feBloco].t}`:''}</b>
-      ${(feLoja||feBloco)?`<button class="btn-s btn-sm" style="width:auto; margin:0;" onclick="feLoja=null; feBloco=null; feDesenhar();">Limpar filtro</button>`:''}
+  </div>`}
+  <div class="card" style="padding:10px;">
+    <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+      <input id="feBusca" placeholder="Buscar produto ou EAN" oninput="feSet('busca',this.value)" style="flex:2 1 190px; width:auto; margin:0;">
+      <select id="feOrdem" aria-label="Ordenar" onchange="feSet('ordem',this.value)" style="flex:1 1 150px; width:auto; margin:0;"><option value="valor">Maior valor</option><option value="vence">Vence primeiro</option><option value="estoque">Maior estoque</option></select>
     </div>
-    <div style="max-height:70vh; overflow:auto;">
+    <div id="feLista"></div>
+  </div>`;
+  document.getElementById("feBusca").value = feBusca;
+  document.getElementById("feOrdem").value = feOrdem;
+  feLista();
+}
+function feLista(){
+  const el = document.getElementById("feLista"); if(!el || !feCache) return;
+  const o = {risco:0,novo:1,parado:2,excesso:3};
+  const sel = feFiltrar().sort((a,b)=> feOrdem==="vence" ? String(a.validade||"9999").localeCompare(String(b.validade||"9999")) || b.valor-a.valor
+    : feOrdem==="estoque" ? b.estoque-a.estoque : (o[a.bloco]-o[b.bloco] || b.valor-a.valor));
+  const tot = sel.reduce((a,i)=>a+i.valor,0);
+  el.innerHTML = `
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; padding:10px 4px 6px;">
+      <span><b>${sel.length} itens · ${brl(tot)}</b><br><span class="muted" style="font-size:12px;">${feLoja?(LOJAS[feLoja]||feLoja):'Todas as lojas'} · ${feBloco?FE_BL[feBloco].t:'Todos os status'}</span></span>
+      ${(feLoja||feBloco||feBusca)?`<button class="btn-s btn-sm" style="width:auto; margin:0;" onclick="feSet('limpar')">Limpar filtros</button>`:''}
+    </div>
+    ${sel.length?`<div style="max-height:70vh; overflow:auto;">
     <table style="width:100%; border-collapse:collapse; font-size:12px;">
       <thead style="position:sticky; top:0; background:#fff; z-index:2;"><tr style="color:var(--mut); text-align:right;"><th style="text-align:left; padding:6px;">Item</th><th style="padding:6px;">Estoque</th><th style="padding:6px;">Valor</th></tr></thead>
-      <tbody>${sel.slice(0,400).map((i,n)=>`<tr style="border-top:1px solid var(--line); ${n%2?'background:#F7F8FA;':''}">
-        <td style="padding:6px;"><span class="badge" style="background:${BL[i.bloco].c}; font-size:10px;">${BL[i.bloco].t}</span> <b>${i.desc||i.ean}</b>
-          <div class="muted" style="font-size:11px;">${LOJAS[i.loja]||i.loja} · ${i.secao||''} · EAN ${i.ean}${i.validade?` · vence ${fmtData(i.validade)} (${i.dias} dias)`:''}</div>
-          <div style="font-size:11px;">${i.obs}</div></td>
+      <tbody>${sel.slice(0,feMax).map((i,n)=>`<tr style="border-top:1px solid var(--line); ${n%2?'background:#F7F8FA;':''}">
+        <td style="padding:8px 6px;"><b style="font-size:13px;">${i.desc||i.ean}</b>
+          <div style="margin:3px 0;"><span class="badge" style="background:${FE_BL[i.bloco].c}; font-size:10px;">${FE_BL[i.bloco].t}</span> <b>${LOJAS[i.loja]||i.loja}</b>${i.validade?` · vence ${fmtData(i.validade)} (${i.dias} dias)`:''}</div>
+          <div>${i.obs}</div>
+          ${FE_BL[i.bloco].a?`<div style="color:${FE_BL[i.bloco].c}; font-weight:600;">${FE_BL[i.bloco].a}</div>`:''}
+          <div class="muted" style="font-size:11px;">${i.secao||''} · EAN ${i.ean}</div></td>
         <td style="padding:6px; text-align:right;">${fmtQ(i.estoque)}</td>
-        <td style="padding:6px; text-align:right; font-weight:600;">${brl(i.valor)}</td></tr>`).join("")}
+        <td style="padding:6px; text-align:right; font-weight:600; white-space:nowrap;">${brl(i.valor)}</td></tr>`).join("")}
       </tbody></table>
-      ${sel.length>400?`<p class="muted center">Mostrando os 400 de maior valor. Filtre por loja para ver o restante.</p>`:''}
-      ${!sel.length?`<p class="muted center">Nenhum item neste filtro. 🎉</p>`:''}
-    </div>
-    <p class="muted" style="font-size:12px; padding:6px;">Quer agir? Para itens em data crítica, use <b>💡 Sugerir preço</b> na aba <b>Meus produtos</b>. Para os demais (ação no ponto de venda, troca, recolhimento ou verba), fale com o comprador da Rende Mais.</p>
-  </div>`;
+      ${sel.length>feMax?`<button class="btn-s" style="margin:10px 0;" onclick="feSet('mais')">Mostrar mais (${feMax} de ${sel.length})</button>`:''}
+    </div>`:`<p class="muted center">Nenhum item neste filtro.</p>`}
+    <p class="muted" style="font-size:12px; padding:6px;">Para itens em data crítica, use <b>Sugerir preço</b> na aba <b>Meus produtos</b>. Para os demais, fale com o comprador da Rende Mais.</p>`;
 }
 
 async function vFornHome(){
