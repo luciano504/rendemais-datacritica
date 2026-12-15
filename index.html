@@ -2589,7 +2589,7 @@ let fornMes = null;
 function setFornLoja(v){ fornLojaSel = v||null; render(); }
 function setFornMes(m){ fornMes = m; render(); }
 /* ================= PORTAL: ESTOQUE NAS LOJAS (parado / excesso / risco de vencer) ================= */
-const FE_SEM_VENDA = 30, FE_COBERTURA = 60;
+const FE_SEM_VENDA = 30, FE_COBERTURA = 60, FE_NOVO = 30, FE_NOVO_VAL = 60; // recém-chegado: entrou há menos de 30 dias e vence em mais de 60
 let feCache = null, feLoja = null, feBloco = null;
 async function vFornEstoque(){
   const view = document.getElementById("view");
@@ -2609,17 +2609,26 @@ async function vFornEstoque(){
       const ignSet = new Set((ign||[]).map(i=>i.ean));
       rv = rv.filter(r=>!ignSet.has(r.ean));
       const itens = {}; // chave ean|loja → item com o bloco de maior gravidade
-      const put = (k, it)=>{ const ordem={risco:3,parado:2,excesso:1}; if(!itens[k] || ordem[it.bloco]>ordem[itens[k].bloco]) itens[k]=it; };
+      const put = (k, it)=>{ const ordem={risco:4,parado:3,novo:2,excesso:1}; if(!itens[k] || ordem[it.bloco]>ordem[itens[k].bloco]) itens[k]=it; };
+      const ult = {}; // entrada mais recente do item na loja
+      rv.forEach(r=>{ const k=r.ean+"|"+r.loja; if(r.entrada && (!ult[k] || r.entrada>ult[k].entrada)) ult[k]=r; });
+      const idade = r => Math.max(0, Math.floor((Date.now()-new Date(r.entrada+"T00:00:00"))/864e5));
+      const ehNovo = r => !!(r && r.entrada && idade(r)<FE_NOVO && Number(r.dias)>FE_NOVO_VAL);
+      const putNovo = (k, r, est, custo, vmd, desc, secao)=> put(k, {bloco:"novo", ean:r.ean, loja:r.loja, desc, secao, estoque:est, custo, vmd, validade:r.validade, dias:r.dias, valor:est*custo,
+        obs:`chegou em ${fmtData(r.entrada)} (${idade(r)===0?"hoje":idade(r)===1?"há 1 dia":"há "+idade(r)+" dias"}) e ${vmd>0?"ainda gira pouco para o estoque":"ainda não vendeu"}: <b>confira se já está na área de venda</b>`});
       rv.forEach(r=>{
         const k = r.ean+"|"+r.loja, est = Number(r.estoque)||0, custo = Number(r.custo)||0;
         if(r.conferir_validade || r.estoque_suspeito || est<=0) return;
+        if(ehNovo(r)){ if(r.sem_venda || Number(r.sobra)>0) putNovo(k, r, est, custo, r.sem_venda?0:(Number(r.vmd)||0), r.descricao, r.secao); return; }
         if(r.sem_venda) put(k, {bloco:"parado", ean:r.ean, loja:r.loja, desc:r.descricao, secao:r.secao, estoque:est, custo, vmd:0, validade:r.validade, dias:r.dias, valor:est*custo, obs:`sem venda no PDV desde a entrada (${fmtData(r.entrada)})`});
-        else if(Number(r.sobra)>0) put(k, {bloco:"risco", ean:r.ean, loja:r.loja, desc:r.descricao, secao:r.secao, estoque:est, custo, vmd:Number(r.vmd)||0, validade:r.validade, dias:r.dias, valor:Number(r.valor_risco)||Number(r.sobra)*custo, sobra:Number(r.sobra), obs:`pelo ritmo de venda, sobram ~${fmtQ(r.sobra)} un no vencimento`});
+        else if(Number(r.sobra)>0) put(k, {bloco:"risco", ean:r.ean, loja:r.loja, desc:r.descricao, secao:r.secao, estoque:est, custo, vmd:Number(r.vmd)||0, validade:r.validade, dias:r.dias, valor:Number(r.valor_risco)||Number(r.sobra)*custo, sobra:Number(r.sobra), obs:`pelo ritmo de venda, devem sobrar ~${fmtQ(r.sobra)} un (conta a venda só até poucos dias antes de vencer)`});
       });
       cat.forEach(c=>{
         const est = Number(c.estoque)||0; if(est<=0) return;
         const vmd = Number(c.vmd30)>0 ? Number(c.vmd30) : (Number(c.vmd90)||0);
         const custo = Number(c.ultimo_custo)||0, k = c.ean+"|"+c.loja;
+        const semV = vmd<=0 || (c.vmd30!==null && c.vmd30!==undefined && Number(c.vmd30)===0);
+        if(ehNovo(ult[k]) && !ult[k].conferir_validade && !ult[k].estoque_suspeito){ if(semV || est/vmd>FE_COBERTURA) putNovo(k, ult[k], est, custo, semV?0:vmd, c.descricao, c.secao); return; }
         if(c.vmd30!==null && c.vmd30!==undefined && Number(c.vmd30)===0) put(k, {bloco:"parado", ean:c.ean, loja:c.loja, desc:c.descricao, secao:c.secao, estoque:est, custo, vmd:0, valor:est*custo, obs:`sem venda nos últimos ${FE_SEM_VENDA} dias`});
         else if(vmd<=0) put(k, {bloco:"parado", ean:c.ean, loja:c.loja, desc:c.descricao, secao:c.secao, estoque:est, custo, vmd:0, valor:est*custo, obs:`sem venda nos últimos ${FE_SEM_VENDA} dias`});
         else { const cob = est/vmd; if(cob>FE_COBERTURA) put(k, {bloco:"excesso", ean:c.ean, loja:c.loja, desc:c.descricao, secao:c.secao, estoque:est, custo, vmd, cob, valor:(est - vmd*FE_COBERTURA)*custo, obs:`estoque para ${Math.round(cob)} dias de venda (${fmtQ(vmd)}/dia)`}); }
@@ -2634,30 +2643,31 @@ function feSet(k,v){ if(k==="loja") feLoja = (feLoja===v?null:v); if(k==="bloco"
 function feDesenhar(){
   const view = document.getElementById("view"); if(!feCache) return;
   const BL = { risco:{t:"Risco de vencer", c:"#C62828", d:"o ritmo de venda não zera o lote antes da validade"},
+               novo:{t:"Recém-chegado", c:"#1565C0", d:`entrou há menos de ${FE_NOVO} dias e ainda não girou; não é risco, mas confira se já está na área de venda`},
                parado:{t:"Parado", c:"#6D4C41", d:"estoque sem venda no PDV"},
                excesso:{t:"Excesso", c:"#EF6C00", d:`estoque acima de ${FE_COBERTURA} dias de venda (valor = o que passa dos ${FE_COBERTURA} dias)`} };
   const todos = feCache.itens;
   const tot = b => todos.filter(i=>i.bloco===b).reduce((a,i)=>a+i.valor,0);
   const lojas = [...new Set(todos.map(i=>i.loja))].sort();
-  const porLoja = lj => { const o={}; ["risco","parado","excesso"].forEach(b=>{ const l=todos.filter(i=>i.loja===lj&&i.bloco===b); o[b]={n:l.length,v:l.reduce((a,i)=>a+i.valor,0)}; }); return o; };
-  const sel = todos.filter(i=>(!feLoja||i.loja===feLoja)&&(!feBloco||i.bloco===feBloco)).sort((a,b)=>{ const o={risco:0,parado:1,excesso:2}; return o[a.bloco]-o[b.bloco] || b.valor-a.valor; });
-  const card = b => `<div class="kpi" style="cursor:pointer; border:2px solid ${feBloco===b?BL[b].c:'transparent'};" onclick="feSet('bloco','${b}')"><div class="v" style="color:${BL[b].c}">${brl(tot(b))}</div><div class="l">${BL[b].t} · ${todos.filter(i=>i.bloco===b).length} itens</div></div>`;
+  const porLoja = lj => { const o={}; ["risco","novo","parado","excesso"].forEach(b=>{ const l=todos.filter(i=>i.loja===lj&&i.bloco===b); o[b]={n:l.length,v:l.reduce((a,i)=>a+i.valor,0)}; }); return o; };
+  const sel = todos.filter(i=>(!feLoja||i.loja===feLoja)&&(!feBloco||i.bloco===feBloco)).sort((a,b)=>{ const o={risco:0,novo:1,parado:2,excesso:3}; return o[a.bloco]-o[b.bloco] || b.valor-a.valor; });
+  const card = b => `<div class="kpi" style="cursor:pointer; flex:1 1 130px; border:2px solid ${feBloco===b?BL[b].c:'transparent'};" onclick="feSet('bloco','${b}')"><div class="v" style="color:${BL[b].c}">${brl(tot(b))}</div><div class="l">${BL[b].t} · ${todos.filter(i=>i.bloco===b).length} itens</div></div>`;
   view.innerHTML = `
   <div class="card">
     <h2>Seu estoque nas lojas Rende Mais</h2>
     <p class="muted">${feCache.nome} — produtos seus que precisam de ação para girar. Valores a custo. Toque num quadro ou numa loja para filtrar.</p>
-    <div class="kpis">${card("risco")}${card("parado")}${card("excesso")}</div>
+    <div class="kpis" style="flex-wrap:wrap;">${card("risco")}${card("novo")}${card("parado")}${card("excesso")}</div>
     <p class="muted" style="font-size:12px; margin-top:6px;">
-      <b style="color:${BL.risco.c}">Risco de vencer</b>: ${BL.risco.d}. · <b style="color:${BL.parado.c}">Parado</b>: ${BL.parado.d}. · <b style="color:${BL.excesso.c}">Excesso</b>: ${BL.excesso.d}.
+      <b style="color:${BL.risco.c}">Risco de vencer</b>: ${BL.risco.d}. · <b style="color:${BL.novo.c}">Recém-chegado</b>: ${BL.novo.d}. · <b style="color:${BL.parado.c}">Parado</b>: ${BL.parado.d}. · <b style="color:${BL.excesso.c}">Excesso</b>: ${BL.excesso.d}.
     </p>
   </div>
   <div class="card">
     <h2>Por loja</h2>
     <table style="width:100%; border-collapse:collapse; font-size:13px;">
-      <thead style="position:sticky; top:0; background:#fff;"><tr style="color:var(--mut); text-align:right;"><th style="text-align:left; padding:6px;">Loja</th><th style="padding:6px;">Risco de vencer</th><th style="padding:6px;">Parado</th><th style="padding:6px;">Excesso</th></tr></thead>
+      <thead style="position:sticky; top:0; background:#fff;"><tr style="color:var(--mut); text-align:right;"><th style="text-align:left; padding:6px;">Loja</th><th style="padding:6px;">Risco de vencer</th><th style="padding:6px;">Recém-chegado</th><th style="padding:6px;">Parado</th><th style="padding:6px;">Excesso</th></tr></thead>
       <tbody>${lojas.map(lj=>{ const o=porLoja(lj); return `<tr style="border-top:1px solid var(--line); cursor:pointer; ${feLoja===lj?'background:#E3F2FD;':''}" onclick="feSet('loja','${lj}')">
         <td style="padding:6px;"><b>${LOJAS[lj]||lj}</b></td>
-        ${["risco","parado","excesso"].map(b=>`<td style="padding:6px; text-align:right;">${o[b].n?`${brl(o[b].v)}<br><span class="muted" style="font-size:11px;">${o[b].n} itens</span>`:'<span class="muted">—</span>'}</td>`).join("")}</tr>`; }).join("")}
+        ${["risco","novo","parado","excesso"].map(b=>`<td style="padding:6px; text-align:right;">${o[b].n?`R$ ${Math.round(o[b].v).toLocaleString("pt-BR")}<br><span class="muted" style="font-size:11px;">${o[b].n} itens</span>`:'<span class="muted">—</span>'}</td>`).join("")}</tr>`; }).join("")}
       </tbody>
     </table>
   </div>
